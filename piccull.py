@@ -21,12 +21,17 @@ import os
 import platform
 import re
 import shutil
+import stat
 import subprocess
 import sys
 import time
 import warnings
 from collections import OrderedDict
 from concurrent.futures import ThreadPoolExecutor
+try:
+    import fcntl
+except ImportError:  # Windows
+    fcntl = None
 from tkinter import filedialog, messagebox, TclError
 import tkinter as tk
 
@@ -108,33 +113,153 @@ def free_name(directory, filename):
     return os.path.join(directory, candidate)
 
 
+class FileChangedError(OSError):
+    """The source file was changed or replaced by something else during a move."""
+
+    def __init__(self, path):
+        super().__init__(errno.EAGAIN, "it was changed or replaced by another program meanwhile", path)
+
+
+def _same_file(a, b):
+    """True if two stat results are the same file, unmodified (size and mtime)."""
+    return (a.st_dev, a.st_ino, a.st_size, a.st_mtime_ns) == (b.st_dev, b.st_ino, b.st_size, b.st_mtime_ns)
+
+
+def _fsync(fd):
+    """fsync, using F_FULLFSYNC on macOS so the data reaches the drive itself."""
+    if fcntl is not None and hasattr(fcntl, 'F_FULLFSYNC'):
+        try:
+            fcntl.fcntl(fd, fcntl.F_FULLFSYNC)
+            return
+        except OSError:
+            pass  # not supported by this filesystem; plain fsync below
+    os.fsync(fd)
+
+
+def _fsync_dir(directory):
+    """Best-effort flush of a folder entry (not possible on Windows)."""
+    try:
+        fd = os.open(directory, os.O_RDONLY)
+    except OSError:
+        return
+    try:
+        os.fsync(fd)
+    except OSError:
+        pass
+    finally:
+        os.close(fd)
+
+
+def _remove_if_ours(path, ours):
+    """Removes path only if it is still the file (dev, inode) we created."""
+    try:
+        now = os.lstat(path)
+        if (now.st_dev, now.st_ino) == (ours.st_dev, ours.st_ino):
+            os.unlink(path)
+    except OSError:
+        pass
+
+
+def _copy_exclusive(src, dst, before):
+    """
+    Copies the regular file src to a newly created dst (O_EXCL: fails if dst
+    exists), with its modification time, and flushes it to disk. On failure
+    the partial copy is removed again.
+    """
+    flags = os.O_RDONLY | getattr(os, 'O_BINARY', 0) | getattr(os, 'O_NOFOLLOW', 0)
+    src_fd = os.open(src, flags)
+    try:
+        if not _same_file(os.fstat(src_fd), before):
+            raise FileChangedError(src)
+        dst_fd = os.open(dst, os.O_WRONLY | os.O_CREAT | os.O_EXCL | getattr(os, 'O_BINARY', 0), 0o666)
+        created = None
+        try:
+            try:
+                with open(dst_fd, 'wb', closefd=False) as out:
+                    with open(src_fd, 'rb', closefd=False) as inp:
+                        shutil.copyfileobj(inp, out, 1024 * 1024)
+                _fsync(dst_fd)
+            finally:
+                # Identity only after writing: on exFAT/FAT an empty file has
+                # a placeholder inode number until data is allocated.
+                created = os.fstat(dst_fd)
+                os.close(dst_fd)
+            if not _same_file(os.fstat(src_fd), before):
+                raise FileChangedError(src)  # written to while it was being copied
+            os.utime(dst, ns=(before.st_atime_ns, before.st_mtime_ns))
+        except BaseException:
+            if created is not None:
+                _remove_if_ours(dst, created)
+            raise
+    finally:
+        os.close(src_fd)
+
+
+def file_identity(path):
+    """(device, inode, size, mtime) of path itself (links are not followed), or None."""
+    try:
+        info = os.lstat(path)
+    except OSError:
+        return None
+    return info.st_dev, info.st_ino, info.st_size, info.st_mtime_ns
+
+
 def move_no_clobber(src, dst):
     """
-    Moves src to dst, never replacing anything that already exists at dst.
+    Moves src to dst. Never replaces anything at dst and never removes
+    anything but the file that was moved.
 
-    A hard link is used where possible, because creating it fails atomically
-    if dst appeared in the meantime. Filesystems without hard links fall back
-    to a checked move.
+    - Regular files are hard-linked to dst where possible (same drive,
+      filesystem with hard links); otherwise (FAT/exFAT memory cards, other
+      drives, some network shares) they are copied into a dst created with
+      O_EXCL and flushed to disk. Both ways of creating dst fail atomically
+      if dst exists, so a file that appears there concurrently is never
+      overwritten.
+    - Symbolic links are moved as links (same target text); the file they
+      point to is never touched.
+    - src is only removed after checking that it is still the same,
+      unmodified file that was linked or copied. If that check or any step
+      fails, whatever was created at dst is removed and src is left as it was.
 
-    :raises FileExistsError: if dst exists; src is left untouched.
+    Remaining limit: portable file APIs have no atomic "remove if still this
+    file", so a different file renamed onto src in the moment between that
+    final check and the removal would be removed instead.
+
+    :raises FileExistsError: if dst exists; nothing was changed.
+    :raises OSError: (including FileChangedError) on failure; nothing was changed.
     """
-    if os.path.lexists(dst):
-        raise FileExistsError(errno.EEXIST, "Destination already exists", dst)
-    if not os.path.islink(src):
+    before = os.lstat(src)
+    linked = False
+    if stat.S_ISLNK(before.st_mode):
+        os.symlink(os.readlink(src), dst)
+    elif not stat.S_ISREG(before.st_mode):
+        raise OSError(errno.EINVAL, "it is not a regular file", src)
+    else:
         try:
             os.link(src, dst)
-        except FileExistsError:
+            linked = True
+        except (FileExistsError, FileNotFoundError):
             raise
+        except OSError:  # no hard links here, or another drive: copy instead
+            _copy_exclusive(src, dst, before)
+    created = None
+    try:
+        created = os.lstat(dst)
+        _fsync_dir(os.path.dirname(os.path.abspath(dst)))
+        # Last check right before removing src, to keep the window above tiny.
+        if not _same_file(os.lstat(src), before) or (
+                linked and (created.st_dev, created.st_ino) != (before.st_dev, before.st_ino)):
+            raise FileChangedError(src)
+        os.unlink(src)
+    except BaseException:
+        if created is not None:
+            _remove_if_ours(dst, created)
+        raise
+    if not linked and not stat.S_ISLNK(before.st_mode):
+        try:
+            os.chmod(dst, stat.S_IMODE(before.st_mode))
         except OSError:
-            pass  # e.g. FAT/exFAT or network drives; use the fallback below
-        else:
-            try:
-                os.unlink(src)
-            except OSError:
-                os.unlink(dst)
-                raise
-            return
-    shutil.move(src, dst)
+            pass  # permissions are cosmetic here; the move itself succeeded
 
 
 class CullSession:
@@ -142,9 +267,12 @@ class CullSession:
     The images of one folder, the current position and the undo history.
 
     Moved images go to '<folder>/pic-culled'. Every move is recorded as an
-    (original path, culled path) pair, so undo only moves the file back and
-    never needs a copy of the image data.
+    (original path, culled path, culled file identity) entry, so undo only
+    moves the file back, never needs a copy of the image data and can tell
+    if the culled file was changed or replaced in the meantime.
     """
+
+    NAME_ATTEMPTS = 5
 
     def __init__(self, directory):
         """
@@ -195,14 +323,23 @@ class CullSession:
                 destination = None
             else:
                 self._ensure_culled_dir()
-                destination = free_name(self.culled_dir, name)
-                move_no_clobber(path, destination)
-                self.history.append((path, destination))
+                destination = self._move_to_free_name(path, name)
+                self.history.append((path, destination, file_identity(destination)))
         except OSError as error:
             verb = "delete" if delete else "move"
             raise CullError(f"Could not {verb} {name}: {error.strerror or error}. Nothing was changed.") from error
         self.drop_current()
         return destination
+
+    def _move_to_free_name(self, path, name):
+        for _attempt in range(self.NAME_ATTEMPTS):
+            destination = free_name(self.culled_dir, name)
+            try:
+                move_no_clobber(path, destination)
+                return destination
+            except FileExistsError:
+                continue  # that name was taken by someone else meanwhile; pick the next free one
+        raise FileExistsError(errno.EEXIST, f"no free name in {CULLED_DIR_NAME} (names keep being taken)")
 
     def _ensure_culled_dir(self):
         if os.path.lexists(self.culled_dir) and not os.path.isdir(self.culled_dir):
@@ -225,18 +362,26 @@ class CullSession:
         """
         if not self.history:
             raise CullError("Nothing to undo.")
-        original, culled = self.history[-1]
+        original, culled, identity = self.history[-1]
         name = os.path.basename(original)
+        culled_name = f"{CULLED_DIR_NAME}/{os.path.basename(culled)}"
         if not os.path.lexists(culled):
             self.history.pop()
             raise CullError(f"Cannot undo: {os.path.basename(culled)} is no longer in {CULLED_DIR_NAME}.")
+        if file_identity(culled) != identity:
+            self.history.pop()
+            raise CullError(f"Cannot undo: {culled_name} was changed or replaced after it was culled, "
+                            "so it was left where it is. Nothing was moved.")
+        conflict = CullError(f"Cannot undo: a file named {name} is already in the folder. "
+                             "Nothing was overwritten; rename or move it, then undo again.")
         if os.path.lexists(original):
-            raise CullError(f"Cannot undo: a file named {name} is already in the folder. "
-                            "Nothing was overwritten; rename or move it, then undo again.")
+            raise conflict
         try:
             move_no_clobber(culled, original)
+        except FileExistsError as error:  # it appeared just now
+            raise conflict from error
         except OSError as error:
-            raise CullError(f"Could not restore {name}: {error.strerror or error}.") from error
+            raise CullError(f"Could not restore {name}: {error.strerror or error}. Nothing was changed.") from error
         self.history.pop()
         position = bisect.bisect([natural_key(p) for p in self.paths], natural_key(original))
         self.paths.insert(position, original)
@@ -380,6 +525,8 @@ class PicCull:
         delete_mode: True if culling permanently deletes instead of moving to pic-culled.
         keybindings: A dictionary mapping action names to Tk key sequences.
         displayed_path: The path whose preview (or error message) is currently on screen.
+        displayed_stamp: Identity and version of that file when it was shown; culling
+            refuses if the file on disk no longer matches it.
         confirm: Callable(title, message) -> bool used for destructive confirmations.
         ask_directory: Callable(initial_dir) -> path or '' used to pick a folder.
     """
@@ -403,10 +550,14 @@ class PicCull:
         self.ask_directory = ask_directory or self._ask_directory
         self.last_directory = os.path.expanduser('~')
         self.displayed_path = None
+        self.displayed_stamp = None
         self.preview_image = None
         self.preview_size = None
         self.settings_window = None
 
+        # Import all Pillow format plugins here, on the Tk thread, so a preview
+        # worker never holds an import lock that the Tk thread then waits for.
+        Image.init()
         self._executor = ThreadPoolExecutor(max_workers=2, thread_name_prefix='piccull-preview')
         self._cache = OrderedDict()
         self._pending = {}
@@ -639,6 +790,7 @@ class PicCull:
                 self._request(path)
             else:
                 self._display(path, entry)
+                self.displayed_stamp = self._cache[path][0]
             self._prefetch()
         self.update_controls()
 
@@ -702,9 +854,10 @@ class PicCull:
 
     @staticmethod
     def _stamp(path):
+        """Identifies the file (and version) a preview was made from."""
         try:
-            stat = os.stat(path)
-            return stat.st_mtime_ns, stat.st_size
+            info = os.stat(path)
+            return info.st_dev, info.st_ino, info.st_mtime_ns, info.st_size
         except OSError:
             return None
 
@@ -800,11 +953,15 @@ class PicCull:
         if self.displayed_path != path:
             self.set_status(f"Wait until {name} is shown before culling it.")
             return
+        if self._changed_since_shown(path):
+            return
         if self.delete_mode and not self.confirm(
                 "Delete permanently?",
                 f"Permanently delete “{name}”?\n\nThis cannot be undone. "
                 f"(Switch Settings to “Move to {CULLED_DIR_NAME}” for undoable culls.)"):
             self.set_status(f"Kept {name}. Nothing was deleted.")
+            return
+        if self._changed_since_shown(path):  # e.g. while the confirmation was open
             return
         try:
             destination = session.cull(delete=self.delete_mode)
@@ -818,6 +975,21 @@ class PicCull:
                                 f"Undo with {describe_sequence(self.keybindings['undo_cull'])}.")
         self._cache.pop(path, None)
         self.show_image()
+
+    def _changed_since_shown(self, path):
+        """
+        If the file on disk is no longer the one whose preview is shown
+        (edited or replaced by another program), shows the current version
+        instead and returns True, so nothing unseen is culled.
+        """
+        stamp = self._stamp(path)
+        if stamp is None or stamp == self.displayed_stamp:
+            return False  # unchanged, or gone (cull reports that itself)
+        self._cache.pop(path, None)
+        self.set_status(f"{os.path.basename(path)} was changed on disk after it was shown. "
+                        "Nothing was culled; showing the current version.", error=True)
+        self.show_image()
+        return True
 
     def undo_cull(self):
         """
@@ -993,11 +1165,30 @@ class PicCull:
 
     # ---- shutdown ----------------------------------------------------------
 
+    CLOSE_WAIT_S = 5.0
+
     def close(self):
         """
         Stops background preview work and closes the window.
+
+        Queued previews are cancelled; ones already decoding are waited for
+        (up to CLOSE_WAIT_S, while still handling Tk events) before the window
+        is destroyed. A worker that outlived the Tk main loop could otherwise
+        end up finalizing Tk objects (fonts of destroyed widgets) when Python's
+        garbage collector runs in that thread; tkinter then waits ~1 s per
+        object for a main loop that is gone. That stalled the test suite for
+        minutes and could likewise delay quitting.
         """
         self._executor.shutdown(wait=False, cancel_futures=True)
+        running = [future for _stamp, future in self._pending.values() if not future.done()]
+        deadline = time.monotonic() + self.CLOSE_WAIT_S
+        while any(not future.done() for future in running) and time.monotonic() < deadline:
+            try:
+                self.master.update()
+            except TclError:
+                break
+            time.sleep(0.005)
+        self._pending.clear()
         self.master.destroy()
 
 

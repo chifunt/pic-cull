@@ -6,7 +6,11 @@ input is delivered to PicCull's own window via method calls or
 event_generate; nothing is sent to other applications.
 """
 
+import gc
 import os
+import threading
+import time
+from tkinter import TclError
 
 import customtkinter as ctk
 import pytest
@@ -54,12 +58,24 @@ class Harness:
         return bool(self.app.img_label.winfo_manager())
 
 
+def finish(harness):
+    try:
+        if harness.root.winfo_exists():
+            harness.app.close()
+    except TclError:
+        pass  # already closed by the test
+    # Finalize this window's Tk objects (fonts etc.) now, on the Tk thread.
+    # Left as garbage, the cyclic GC may later run them in some other thread,
+    # where tkinter waits ~1 s per object: that was the intermittent "hang".
+    harness.app = harness.root = None
+    gc.collect()
+
+
 @pytest.fixture
 def h():
     harness = Harness()
     yield harness
-    if harness.root.winfo_exists():
-        harness.app.close()
+    finish(harness)
 
 
 def test_opens_folder_and_shows_first_image(h, shapes):
@@ -312,3 +328,86 @@ def test_shortcut_labels():
     assert d("<Control-Key-z>") == "Ctrl+Z"
     assert d("<Command-Key-z>") == "⌘Z"
     assert d("<Key-BackSpace>") == "Backspace"
+
+
+def test_close_waits_for_running_decodes(h, shapes, monkeypatch):
+    """No preview worker may still run Python code after the window is gone."""
+    real = piccull.load_preview
+    release = threading.Event()
+
+    def slow(path, max_size):
+        release.wait(0.5)
+        return real(path, max_size)
+    monkeypatch.setattr(piccull, "load_preview", slow)
+    assert h.app.open_directory(str(shapes))
+    futures = [future for _stamp, future in h.app._pending.values()]
+    assert futures and not any(f.done() for f in futures)
+    h.app.close()
+    assert all(f.done() for f in futures)
+
+
+def test_close_gives_up_waiting_after_the_bound(h, shapes, monkeypatch):
+    release = threading.Event()
+    monkeypatch.setattr(piccull, "load_preview", lambda path, max_size: release.wait(5))
+    monkeypatch.setattr(PicCull, "CLOSE_WAIT_S", 0.3)
+    h.app.open_directory(str(shapes))
+    start = time.monotonic()
+    h.app.close()
+    assert time.monotonic() - start < 2
+    release.set()
+
+
+def test_cull_refuses_a_file_replaced_after_it_was_shown(h, shapes):
+    h.open(shapes)
+    assert h.shown() == "01_red_circle.png"
+    replacement = shapes.parent / "replacement.png"
+    synthetic.draw_shape((10, 10, 10), "square", size=(200, 300)).save(replacement)
+    os.replace(replacement, shapes / "01_red_circle.png")  # another program saves over it
+    before = snapshot(str(shapes))
+    h.app.cull_image()
+    assert "changed on disk after it was shown. Nothing was culled" in h.status()
+    assert snapshot(str(shapes)) == before
+    h.app.wait_for_preview()
+    assert h.shown() == "01_red_circle.png" and "200×300" in h.app.info_label.cget("text")
+    h.app.cull_image()  # now the version on screen is culled
+    assert (shapes / "pic-culled" / "01_red_circle.png").exists()
+
+
+def test_delete_refused_if_file_changes_while_confirmation_is_open(h, shapes):
+    h.open(shapes)
+    h.confirm_answer = True
+    h.app.apply_settings(delete_mode=True)
+    target = shapes / "01_red_circle.png"
+
+    def confirm_while_file_is_replaced(title, message):
+        h.confirmations.append((title, message))
+        synthetic.draw_shape((10, 10, 10), "square").save(shapes / "new.tmp", "PNG")
+        os.replace(shapes / "new.tmp", target)
+        return True
+    h.app.confirm = confirm_while_file_is_replaced
+    others = {k: v for k, v in snapshot(str(shapes)).items() if k != target.name}
+    h.app.cull_image()
+    assert h.confirmations[-1][0] == "Delete permanently?"
+    assert "Nothing was culled" in h.status()
+    after = snapshot(str(shapes))
+    assert target.name in after  # the unseen new version was not deleted
+    assert {k: v for k, v in after.items() if k != target.name} == others
+
+
+def test_closed_window_leaves_nothing_for_other_threads_to_finalize(shapes):
+    """Regression for the intermittent suite stall (see finish() and PicCull.close)."""
+    harness = Harness()
+    harness.open(shapes)
+    harness.app.open_settings()
+    harness.root.update()
+    finish(harness)
+    took = []
+
+    def collect_in_worker():
+        start = time.monotonic()
+        gc.collect()
+        took.append(time.monotonic() - start)
+    worker = threading.Thread(target=collect_in_worker)
+    worker.start()
+    worker.join(30)
+    assert took and took[0] < 0.5, f"gc in a non-Tk thread took {took}"

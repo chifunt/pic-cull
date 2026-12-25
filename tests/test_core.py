@@ -67,7 +67,7 @@ def test_cull_moves_to_culled_folder_and_advances(shapes):
     assert dest == str(shapes / "pic-culled" / os.path.basename(target))
     assert sha256(dest) == digest and not os.path.exists(target)
     assert names([session.current]) == ["03_blue_triangle.png"]  # next image slides into place
-    assert session.history == [(target, dest)]
+    assert [entry[:2] for entry in session.history] == [(target, dest)]
 
 
 def test_cull_last_image_lands_on_new_last_image(shapes):
